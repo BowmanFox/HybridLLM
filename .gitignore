@@ -1,0 +1,6 @@
+# llama.cpp build, converter venv, logs and machine-specific plans
+state/
+__pycache__/
+*.pyc
+# private notes, never published
+*.local.md
