@@ -44,7 +44,7 @@ Technique stack (paper -> what this program does)               [E] = experiment
 Models that only ship safetensors (finetunes such as OpenUncensored/Ergo-Uncensored) are downloaded from
 Hugging Face and converted to GGUF here with llama.cpp's own converter: plan -> download -> convert.
 
-Commands: doctor | install-llama | plan | download | convert | compare | link | bench-disk | requant |
+Commands: run (every step in order) | models | remove | doctor | install-llama | plan | download | convert | compare | link | bench-disk | requant |
           profile | prune | serve | bench | tune | quality | chat
 Run "hybrid <command> --help" for options.
 """
@@ -93,7 +93,7 @@ SOURCES_FILE = STATE_DIR / "sources.json"               # per safetensors repo: 
 LLAMA_DIR = STATE_DIR / "llama.cpp"
 LOG_DIR = STATE_DIR / "logs"
 CONVERT_DIR = STATE_DIR / "convert"                     # llama.cpp's converter + its Python environment
-UA = "hybrid-llm/2.1"
+UA = "hybrid-llm/2.2"
 # Files of a safetensors repo the GGUF converter has no use for.
 # Python files are never fetched: llama.cpp's converter can run code that sits next to a model (trust_remote_code).
 SRC_SKIP_RE = re.compile(r"(^|/)\.gitattributes$|\.(pdf|png|jpe?g|gif|pt|bin|onnx|msgpack|h5|py[cdw]?)$", re.I)
@@ -1148,9 +1148,22 @@ class ExpertPinner:
         self.mode = "off"
         self.error = ""
         self.done = threading.Event()
+        self.closed = False
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
+
+    def close(self) -> None:
+        """Give the RAM back (closing a mapping unlocks its pages)."""
+        self.done.wait()
+        self.closed = True
+        self.views.clear()
+        for x in self.maps + self.files:
+            try:
+                x.close()
+            except (BufferError, OSError):
+                pass
+        self.maps.clear()
 
     def _run(self) -> None:
         total = sum(n for _, _, n in self.ranges)
@@ -1199,8 +1212,13 @@ class ExpertPinner:
     def _rewarm(self) -> None:
         while True:                                     # keeps pages hot when locking was refused
             time.sleep(30)
-            for (_, off, n), m in zip(self.ranges, self.maps):
-                self._touch(m, off % mmap.ALLOCATIONGRANULARITY, n)
+            if self.closed:
+                return
+            try:
+                for (_, off, n), m in zip(self.ranges, list(self.maps)):
+                    self._touch(m, off % mmap.ALLOCATIONGRANULARITY, n)
+            except ValueError:                          # closed meanwhile
+                return
 
     def _locker(self, total: int):
         if IS_WIN:
@@ -3059,7 +3077,7 @@ def cmd_profile(args) -> None:
         die("llama-imatrix not found - run: hybrid install-llama")
     text = Path(args.text) if args.text else STATE_DIR / "calibration.txt"
     if not args.text:
-        text.write_text(BUILTIN_CALIBRATION * 4, encoding="utf-8")
+        text.write_text(BUILTIN_CALIBRATION * 12, encoding="utf-8")     # llama-imatrix wants at least two contexts
         say("Using the built-in calibration text. For best results pass --text with your own chats/code.")
     out = STATE_DIR / "imatrix.gguf"
     h = llama_help(tool, "imatrix")
@@ -3074,10 +3092,10 @@ def cmd_profile(args) -> None:
     r = subprocess.run(cmd)
     if r.returncode != 0 or not out.exists():
         die(f"llama-imatrix failed (exit {r.returncode})")
-    load_profile(st, out)
+    load_profile(st, out, args.text or "built-in")
 
 
-def load_profile(st: dict, path: Path) -> None:
+def load_profile(st: dict, path: Path, text: str | None = None) -> None:
     h = read_local_header(path)
     counts, score = {}, {}
     by_name = {t["name"]: t for t in h["tensors"]}
@@ -3096,7 +3114,7 @@ def load_profile(st: dict, path: Path) -> None:
         width = len(a) // n_exp
         # REAP-proxy: mean activation energy entering each expert's down projection, per routed token
         score[lay] = [math.sqrt(sum(a[e * width:(e + 1) * width]) / max(counts[lay][e], 1.0)) for e in range(n_exp)]
-    st["profile"] = {"counts": counts, "score": score, "source": str(path)}
+    st["profile"] = {"counts": counts, "score": score, "source": str(path), "text": text}
     n_exp = len(next(iter(counts.values())))
     pe = per_expert_bytes(st["tensors"], n_exp)
     ranked = sorted((c for cs in counts.values() for c in cs), reverse=True)
@@ -3142,6 +3160,10 @@ def cmd_prune(args) -> None:
         f"writing ~{gb(est)} to {out_dir}")
     say("  REAP reports ~no loss at 25% on coding/MC for 1T MoEs, but tool use and long agentic tasks degrade.")
     say("  Check with: hybrid quality  (before deleting anything)")
+    if prof.get("text") in (None, "built-in"):
+        say("  WARNING: " + ("this profile comes from the built-in English text" if prof.get("text") else "it is not known which "
+            "text this profile comes from") + ". Experts for other languages and topics look\n  unused in it and would be "
+            "cut for good (2611.07654 measured that loss). First run: hybrid profile --text <your own chats/code>")
     if (disk_free(str(out_dir.drive or out_dir.anchor)) or 0) < est + 5 * GiB:
         die("not enough free space there; pick another drive with --out")
     if args.dry_run:
@@ -3171,7 +3193,7 @@ def cmd_prune(args) -> None:
 # --------------------------------------------------------------------------- serving
 
 DEFAULT_SERVE = {"kv": "auto", "threads": "physical", "cpu_share": None, "ub": 2048, "spec": "off",
-                 "experts": None, "experts_scale": 1.0, "cache_ram": 2048, "prio": 2}
+                 "experts": None, "experts_scale": 1.0, "cache_ram": 2048, "prio": 2, "store": "mmap", "route": "all"}
 
 
 def thread_flags(mode: str, help_text: str) -> list[str]:
@@ -3188,6 +3210,17 @@ def thread_flags(mode: str, help_text: str) -> list[str]:
     if mask and "--cpu-mask" in help_text:
         f += ["-C", mask] + (["--cpu-strict", "1"] if strict and "--cpu-strict" in help_text else [])
     return f
+
+
+def override_kv(st: dict, ov: dict) -> list[str]:
+    arch, kvo = st["plan"]["arch"], []
+    if ov.get("experts"):
+        kvo.append(f"{arch}.expert_used_count=int:{int(ov['experts'])}")
+    scale = float(ov.get("experts_scale") or 1.0)
+    if scale != 1.0:
+        base = float(st["meta_keys"].get(f"{arch}.expert_weights_scale") or 1.0)
+        kvo.append(f"{arch}.expert_weights_scale=float:{base * scale:.6f}")
+    return ["--override-kv", ",".join(kvo)] if kvo else []
 
 
 def build_command(st: dict, exe: Path, port: int, ov: dict, help_text: str = "") -> list[str]:
@@ -3209,30 +3242,21 @@ def build_command(st: dict, exe: Path, port: int, ov: dict, help_text: str = "")
     if has("--cache-ram"):
         cmd += ["--cache-ram", str(ov.get("cache_ram", 2048))]        # small: RAM is worth more as expert cache
     cache = ov.get("moe_cache_mib", p["moe_cache_mib"])
-    if cache > 0 and not ov.get("no_moe_cache") and has("--moe-cache-mib"):
+    if cache > 0 and not ov.get("no_moe_cache") and ov.get("store", "mmap") == "mmap" and has("--moe-cache-mib"):
         cmd += ["--moe-cache-mib", str(cache)]
         if ov.get("cpu_share") is not None and has("--moe-cache-cpu-share"):
             cmd += ["--moe-cache-cpu-share", f"{float(ov['cpu_share']):.2f}"]
-    kvo = []
-    arch = p["arch"]
-    if ov.get("experts"):
-        kvo.append(f"{arch}.expert_used_count=int:{int(ov['experts'])}")
-    scale = float(ov.get("experts_scale") or 1.0)
-    if scale != 1.0:
-        base = float(st["meta_keys"].get(f"{arch}.expert_weights_scale") or 1.0)
-        kvo.append(f"{arch}.expert_weights_scale=float:{base * scale:.6f}")
-    if kvo:
-        cmd += ["--override-kv", ",".join(kvo)]
-    spec = ov.get("spec", "off")
+    cmd += override_kv(st, ov)
+    spec, draft_max = ov.get("spec", "off"), str(int(ov.get("draft_max") or 3))
     if spec == "ngram" and has("--spec-type"):
         # LLMA / prompt lookup: drafts copied from the context, no draft model in VRAM.
-        cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", "3", "--spec-draft-n-max", "3"]
+        cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-m", draft_max, "--spec-draft-n-max", draft_max]
     elif spec in ("draft", "dspark"):
         if not ov.get("draft"):
             die("--spec draft/dspark needs --draft path\\to\\draft.gguf")
         if has("--spec-type"):
             cmd += ["--spec-type", "draft-dspark" if spec == "dspark" else "draft-simple", "-md", ov["draft"],
-                    "--spec-draft-n-max", "3", "-ngld", "all", "-ctkd", k, "-ctvd", v]
+                    "--spec-draft-n-max", draft_max, "-ngld", "all", "-ctkd", k, "-ctvd", v]
         else:
             cmd += ["-md", ov["draft"]]
     return cmd
@@ -3249,12 +3273,13 @@ def health(port: int) -> int | None:
 
 
 class Server:
-    def __init__(self, cmd: list[str], verbose: bool):
+    def __init__(self, cmd: list[str], verbose: bool, env: dict | None = None):
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.log = LOG_DIR / f"server-{time.strftime('%Y%m%d-%H%M%S')}.log"
         self.tail: list[str] = []
+        self.tree = "inferssd" in Path(cmd[0]).stem.lower()           # a wrapper that starts the real server
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                     encoding="utf-8", errors="replace")
+                                     encoding="utf-8", errors="replace", env={**os.environ, **(env or {})})
         self.th = threading.Thread(target=self._pump, args=(verbose,), daemon=True)
         self.th.start()
 
@@ -3278,6 +3303,8 @@ class Server:
         return self.proc.poll() is None
 
     def stop(self) -> None:
+        if self.tree:
+            kill_tree(self.proc)
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -3289,8 +3316,11 @@ class Server:
 
 def serve_overrides(st: dict, args) -> dict:
     ov = dict(DEFAULT_SERVE)
-    ov.update(st.get("tuned", {}).get("best", {}))
-    for k in ("ctx", "kv", "threads", "cpu_share", "ub", "spec", "experts", "experts_scale", "draft", "cache_ram"):
+    ov.update(tuned_best(st))
+    if any(getattr(args, k, None) for k in ("store", "route")):      # asked for: leftovers of the tuned setup don't apply
+        ov.update(store="mmap", route="all", cpu_share=None)
+    for k in ("ctx", "kv", "threads", "cpu_share", "ub", "spec", "experts", "experts_scale", "draft", "cache_ram",
+              "store", "route", "bits", "keep", "draft_max", "hx_ram_gb", "apro_low", "cecar_tau"):
         val = getattr(args, k, None)
         if val is not None:
             ov[k] = val
@@ -3316,19 +3346,30 @@ def start_pinning(st: dict, args) -> ExpertPinner | None:
 
 def launch_with_retries(st: dict, exe: Path, port: int, ov: dict, verbose: bool, timeout: int,
                         attempts: int = 6) -> Server:
+    env = engine_env(st, ov)
+    if env:
+        exe = find_engine() or die("our engine is not built - run: hybrid install-engine")
     help_text = llama_help(exe)
     if "--moe-cache-mib" not in help_text:
         ov["no_moe_cache"] = True
+    if ov.get("store", "mmap") == "mmap" and not ov.get("no_moe_cache"):
+        fit_expert_cache(st)
     reserve = st["reserve_gb"] * GiB
     for attempt in range(1, attempts + 1):
-        cmd = build_command(st, exe, port, ov, help_text)
-        srv = Server(cmd, verbose)
-        say(f"\n[attempt {attempt}] starting llama.cpp (log: {srv.log})")
+        ssd = ov.get("store") == "inferssd"
+        cmd, env = inferssd_command(st, port, ov) if ssd else (build_command(st, exe, port, ov, help_text), env)
+        srv = Server(cmd, verbose, env)
+        say(f"\n[attempt {attempt}] starting {'InferSSD' if ssd else 'llama.cpp'} (log: {srv.log})")
+        if env and not ssd:
+            say("  " + " ".join(f"{k}={v}" for k, v in env.items()))
         say("  " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         if srv.wait_ready(port, timeout):
             return srv
         srv.stop()
         text = "".join(srv.tail).lower()
+        if ssd or re.search(r"\bhx: (?!mode )", text):
+            why = re.findall(r"hx: (.+)", text)
+            die(f"{setup_name(ov)} did not start" + (f": {why[-1]}" if why else "") + f". Full log: {srv.log}")
         if "unknown model architecture" in text:
             die("this llama.cpp build cannot load the model architecture - run: hybrid install-llama")
         m = re.search(r"(?:invalid|unknown|unsupported) argument:?\s*(--?[\w-]+)", text) or \
@@ -3351,10 +3392,14 @@ def launch_with_retries(st: dict, exe: Path, port: int, ov: dict, verbose: bool,
             hw = dict(st["hw"])
             hw["gpu"] = detect_gpu() or hw["gpu"]
             st["plan"] = plan_from_state(st, hw, reserve=int(reserve), ub=int(ov.get("ub") or 512))
+            if ov.get("store", "mmap") == "mmap":
+                fit_expert_cache(st)
             continue
         say("".join(srv.tail[-40:]))
         die(f"llama.cpp exited (code {srv.proc.returncode}). Full log: {srv.log}")
-    die(f"gave up after {attempts} attempts")
+    low = free_memory()[1]
+    die(f"gave up after {attempts} attempts" + (f". Windows can promise only {gb(low)} more memory to programs, and loading a model "
+        f"takes more than that for a moment: close other programs or make the page file larger" if low < gpu_need(st["plan"]) + 12 * GiB else ""))
 
 
 def cmd_serve(args) -> None:
@@ -3366,13 +3411,20 @@ def cmd_serve(args) -> None:
     if not exe:
         die("llama.cpp not installed - run: hybrid install-llama")
     ov = serve_overrides(st, args)
+    bad = why_not(st, ov)
+    if bad:
+        if any(getattr(args, k, None) for k in ("store", "route")) or conflict(ov):
+            die(f"{setup_name(ov)}: {bad}")
+        say(f"The setup 'hybrid auto' chose ({setup_name(ov)}) cannot be used now: {bad}\n  Using stock llama.cpp instead.")
+        ov.update(store="mmap", route="all")
+    say(f"Setup: {setup_name(ov)}" + ("" if same_output(ov) else "  [E] changes the model's output"))
     if ov.get("experts"):
         say(f"EXPERIMENTAL: {ov['experts']} active experts instead of the model's "
             f"{st['meta_keys'].get(st['plan']['arch'] + '.expert_used_count')} (AdapMoE / 2610.28369)."
             f" Check quality with: hybrid quality --experts {ov['experts']}")
     k, v, desc = resolve_kv(ov["kv"], int(ov["ctx"]), llama_help(exe))
     say(f"KV cache: {desc} ({k}/{v})")
-    pinner = start_pinning(st, args)
+    pinner = start_pinning(st, args) if ov["store"] == "mmap" else None
     srv = launch_with_retries(st, exe, args.port, ov, args.verbose, args.load_timeout)
     say(f"\nReady: OpenAI-compatible API at http://127.0.0.1:{args.port}/v1  (web UI at http://127.0.0.1:{args.port})")
     if pinner:
@@ -3389,9 +3441,9 @@ def cmd_serve(args) -> None:
 
 # --------------------------------------------------------------------------- measuring
 
-def chat_request(port: int, messages: list, max_tokens: int, stream_cb=None, think_cb=None) -> dict:
+def chat_request(port: int, messages: list, max_tokens: int, stream_cb=None, think_cb=None, extra=None) -> dict:
     body = json.dumps({"messages": messages, "max_tokens": max_tokens, "stream": True,
-                       "stream_options": {"include_usage": True}, "timings_per_token": False}).encode()
+                       "stream_options": {"include_usage": True}, "timings_per_token": False, **(extra or {})}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
     t0, first, text, usage, timings, pieces = time.time(), None, [], {}, {}, 0
@@ -3462,63 +3514,22 @@ def cmd_tune(args) -> None:
     exe = find_llama_server()
     if not exe:
         die("llama.cpp not installed - run: hybrid install-llama")
-    h = llama_help(exe)
-    topo = cpu_topology()
     best = dict(DEFAULT_SERVE)
-    best.update(st.get("tuned", {}).get("best", {}))
+    best.update(tuned_best(st))
     best["ctx"] = min(st["ctx"], 8192)
-    axes = [("threads", ["physical", "logical"] + (["pcores", "pcores-ht"] if topo["hybrid"] else []))]
-    if "--moe-cache-cpu-share" in h and st["plan"]["moe_cache_mib"] > 0:
-        axes.append(("cpu_share", [None, 0.5, 1.0]))
-    axes.append(("spec", ["off", "ngram"] if "--spec-type" in h else ["off"]))
+    if best.get("store") == "inferssd":
+        die("the chosen setup is InferSSD, which tunes itself")
+    if why_not(st, best):
+        best.update(store="mmap", route="all")
+    axes = tune_axes(st, llama_help(exe), best)
     if args.experts:
         axes.append(("experts", [None] + args.experts))
-    results = st.setdefault("tuned", {}).setdefault("results", [])
-    pinner = start_pinning(st, args)
-    if pinner:
-        while not pinner.done.wait(0.5):                # short waits, so Ctrl+C / Ctrl+Break get through
-            pass
-
-    def trial(cfg) -> float:
-        key = json.dumps(cfg, sort_keys=True)
-        for r in results:
-            if r["cfg"] == key and r.get("tps"):
-                say(f"  (cached) {r['tps']:.3f} tok/s")
-                return r["tps"]
-        try:
-            srv = launch_with_retries(st, exe, args.port, dict(cfg), False, args.load_timeout, attempts=2)
-        except SystemExit:
-            return 0.0
-        try:
-            chat_request(args.port, [{"role": "user", "content": "Say hi."}], 8)       # warm-up
-            r = chat_request(args.port, [{"role": "user", "content": BENCH_PROMPT}], args.tokens)
-            tps = r["tps"]
-        except Exception as e:
-            say(f"  trial failed: {e}")
-            tps = 0.0
-        finally:
-            srv.stop()
-        results.append({"cfg": key, "tps": tps, "at": time.strftime("%Y-%m-%d %H:%M")})
-        save_state(st)
-        return tps
-
-    say(f"Tuning on {len(axes)} axes; each trial loads the model and decodes {args.tokens} tokens.")
-    best_tps = trial(best)
+    fit_expert_cache(st, 2 * GiB)                     # once, with room to spare: every trial gets the same GPU cache
+    say(f"Tuning {setup_name(best)} on {len(axes)} axes; each trial loads the model and decodes {args.tokens} tokens.")
+    best_tps = measure_setup(st, exe, best, args)
     say(f"baseline {best_tps:.3f} tok/s")
-    for name, values in axes:
-        for val in values:
-            if best.get(name) == val:
-                continue
-            cfg = dict(best, **{name: val})
-            say(f"\n-- {name} = {val}")
-            tps = trial(cfg)
-            say(f"   {tps:.3f} tok/s  (best so far {best_tps:.3f})")
-            if tps > best_tps * 1.03:            # 3% margin against noise
-                best, best_tps = cfg, tps
-    best.pop("ctx", None)
-    st["tuned"]["best"] = {k: v for k, v in best.items() if v is not None or k == "cpu_share"}
-    st["tuned"]["best_tps"] = best_tps
-    save_state(st)
+    best, best_tps = descend(st, exe, best, best_tps, axes, args)
+    save_best(st, best, best_tps)
     say(f"\nBest: {best_tps:.3f} tokens/s with {json.dumps(st['tuned']['best'])}")
     say("hybrid serve uses these settings from now on (command-line options still override).")
     if args.experts:
@@ -3529,42 +3540,32 @@ def cmd_quality(args) -> None:
     """Perplexity gate for the experimental methods (fewer experts, pruning, 4-bit KV)."""
     st = need_state()
     check_complete(st)
-    tool = find_tool("perplexity")
-    if not tool:
-        die("llama-perplexity not found - run: hybrid install-llama")
-    text = Path(args.text) if args.text else STATE_DIR / "calibration.txt"
-    if not args.text:
-        text.write_text(BUILTIN_CALIBRATION * 8, encoding="utf-8")
-    h = llama_help(tool, "perplexity")
+    text, _ = calibration_text(args, 8)
     k, v, _ = resolve_kv(args.kv, 2048, llama_help(find_llama_server()) if find_llama_server() else "")
-    runs = [("baseline", None, "q8_0", "q8_0")]
+    runs = [("baseline", {}, ("q8_0", "q8_0"))]
     if args.experts:
-        runs.append((f"experts={args.experts}", args.experts, "q8_0", "q8_0"))
+        runs.append((f"experts={args.experts}", {"experts": args.experts, "experts_scale": args.experts_scale}, ("q8_0", "q8_0")))
     if args.kv != "q8":
-        runs.append((f"kv={args.kv}", None, k, v))
-    arch = st["plan"]["arch"]
+        runs.append((f"kv={args.kv}", {}, (k, v)))
+    if args.store or args.route:
+        ov = {n: x for n in ("store", "route", "bits", "keep", "hx_ram_gb", "apro_low", "cecar_tau") if (x := getattr(args, n, None)) is not None}
+        if why := why_not(st, ov):
+            die(f"{setup_name(ov)}: {why}")
+        if ov.get("store") == "inferssd":
+            die("InferSSD runs the model's own weights and routing; there is no loss to measure")
+        runs.append((setup_name(ov), ov, ("q8_0", "q8_0")))
     res = {}
-    for label, experts, kt, vt in runs:
-        cmd = tool_cmd(tool, "perplexity") + ["-m", str(first_shard(st)), "-f", str(text), "-c", "512",
-                                              "-b", "2048", "-ub", "2048", "--chunks", str(args.chunks),
-                                              "-fa", "on", "-ctk", kt, "-ctv", vt,
-                                              "-t", str(cpu_topology()["physical"])] + placement_flags(st, h)
-        if experts:
-            cmd += ["--override-kv", f"{arch}.expert_used_count=int:{experts}"]
-            if args.experts_scale != 1.0:
-                base = float(st["meta_keys"].get(f"{arch}.expert_weights_scale") or 1.0)
-                cmd[-1] += f",{arch}.expert_weights_scale=float:{base * args.experts_scale:.6f}"
-        say(f"\n== {label}\n  " + " ".join(cmd))
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        out = r.stdout + r.stderr
-        m = re.findall(r"estimated PPL\s*=\s*([\d.]+)", out) or re.findall(r"\[\d+\]([\d.]+)", out)
-        res[label] = float(m[-1]) if m else None
+    for label, ov, kv in runs:
+        say(f"\n== {label}")
+        res[label], out = run_perplexity(st, ov, text, args.chunks, kv=kv)
+        if res[label] is None:
+            say("  failed:\n" + out[-800:])
         say(f"  perplexity: {res[label]}")
     base = res.get("baseline")
     say("\nResult (lower is better):")
     for label, ppl in res.items():
         delta = f"  ({(ppl / base - 1) * 100:+.1f}%)" if base and ppl and label != "baseline" else ""
-        say(f"  {label:16s} {ppl}{delta}")
+        say(f"  {label:24s} {ppl}{delta}")
     say("Rule of thumb: under +2% is hard to notice in chat; over +5% is a real quality loss.")
     st.setdefault("measured", {})["quality"] = res
     save_state(st)
@@ -3590,9 +3591,1184 @@ def cmd_chat(args) -> None:
         print(f"\n  [{r['tokens']} tokens, {r['tps']:.2f} tok/s]")
 
 
+# --------------------------------------------------------------------------- methods: what exists, what combines
+
+ENGINE_SRC = Path(__file__).resolve().parent / "engine"  # our llama.cpp additions (hx)
+ENGINE_DIR = STATE_DIR / "engine"                        # llama.cpp built with them, one folder per release
+INFERSSD_DIR = STATE_DIR / "inferssd"
+METHOD_FOLDER = "hybrid-methods"                         # next to the model: packs, calibration, indexes
+
+# Where the routed experts live and who runs them. "same": the model's own weights, so the output is not degraded.
+STORES = {
+    "mmap": {"same": True, "engine": "llama", "what": "stock llama.cpp: memory-mapped file, GPU expert cache, hot-expert lock"},
+    "exact": {"same": True, "engine": "hx", "what": "whole experts read past the page cache into a RAM cache (direct I/O, as in SSD-LLaMA)"},
+    "paged": {"same": False, "engine": "hx", "what": "PagedMoE (2611.03173): bitplanes, precision per expert chosen before the read"},
+    "apro": {"same": False, "engine": "hx", "what": "APRO-MoE (2612.16084): low bits of every expert in RAM, the rest for the busiest ones"},
+    "inferssd": {"same": True, "engine": "inferssd", "what": "InferSSD (SSD-LLaMA, 2609.18110): its authors' engine, a separate program"},
+}
+# How a token's experts are picked.
+ROUTES = {
+    "all": {"same": True, "what": "the model's own routing"},
+    "keep": {"same": False, "what": "KEEP (2611.36547): answers use only the experts the prompt predicts"},
+    "cecar": {"same": False, "what": "CECAR (2611.20119): leans to experts already in RAM, skips weak ones that are not"},
+}
+# (settings, why they do not go together). A setting matches by value, or by any value of a tuple. True = "is set".
+CONFLICTS = [
+    ({"store": "mmap", "route": "cecar"}, "CECAR has to know which experts are in RAM, and with a memory-mapped file only Windows knows"),
+    ({"store": "apro", "route": "keep"}, "APRO-MoE never waits for the SSD, so dropping experts would only cost quality"),
+    ({"store": "apro", "route": "cecar"}, "with APRO-MoE every expert is in RAM, so there is nothing for CECAR to avoid"),
+    ({"store": "inferssd", "route": ("keep", "cecar")}, "InferSSD is a separate program with its own router"),
+    ({"store": "inferssd", "spec": ("ngram", "draft", "dspark")}, "InferSSD sets up drafting itself"),
+    ({"store": "inferssd", "experts": True}, "InferSSD has no option to change the number of active experts"),
+    ({"store": "inferssd", "kv": ("f16", "q8", "turbo", "turbo5", "native")}, "InferSSD chooses its KV cache format itself"),
+    ({"store": ("exact", "paged", "apro", "inferssd"), "cpu_share": True}, "this splits work with llama.cpp's GPU expert cache, which only the mmap store uses"),
+]
+# Pairs that one setting already rules out, for the overview.
+EXCLUSIVE = [("paged + apro", "both decide which bits of an expert are in RAM"),
+             ("keep + cecar", "KEEP already has every expert it allows in RAM, so CECAR would have nothing to skip"),
+             ("GPU expert cache / hot-expert lock + exact, paged, apro, inferssd", "these stores do their own caching; "
+              "the launcher turns the other two off, or the same RAM would be spent twice")]
+COMBINES = "requant and prune go with every store; KV compression, thread layout, prompt batch size, speculative decoding, " \
+           "its draft length and --experts go with every store except inferssd, which sets these up itself"
+
+
+def conflict(cfg: dict) -> str | None:
+    """Why these settings cannot be used together, or None."""
+    for rule, why in CONFLICTS:
+        for k, want in rule.items():
+            have = cfg.get(k)
+            if not (have is not None if want is True else have in (want if isinstance(want, tuple) else (want,))):
+                break
+        else:
+            return why
+    return None
+
+
+def free_memory() -> tuple[int, int]:
+    """(free RAM, memory the system can still promise to programs). On Windows the second is often the smaller one:
+    it also covers memory that programs asked for without using it, and all GPU memory."""
+    if IS_WIN:
+        class MS(ctypes.Structure):
+            _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(f"v{i}", ctypes.c_ulonglong) for i in range(7)]
+        m = MS()
+        m.n = ctypes.sizeof(MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return int(m.v1), int(m.v3)
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024, 1 << 62
+    return 0, 0
+
+
+def gpu_need(p: dict) -> int:
+    """GPU memory of the plan without the expert cache."""
+    return p["gpu_bytes"] + p.get("kv_bytes", 0) + p.get("compute_bytes", 0)
+
+
+def fit_expert_cache(st: dict, spare: int = 0) -> None:
+    """Shrink llama.cpp's GPU expert cache when Windows cannot promise the memory for it."""
+    p = st["plan"]                                    # 8 GiB: llama.cpp needs that for a moment while it starts
+    room = free_memory()[1] - gpu_need(p) - p["cpu_hot_bytes"] - 8 * GiB - spare
+    if p["moe_cache_mib"] * MiB > room:
+        new = max(0, room // MiB)
+        say(f"Windows can promise only {gb(free_memory()[1])} more memory to programs, and GPU memory counts too: GPU expert "
+            f"cache {p['moe_cache_mib']:,} -> {new:,} MiB.\n  Closing other programs or a larger page file gives it back.")
+        st["plan"] = dict(p, moe_cache_mib=new)
+
+
+def has_avx2() -> bool:
+    if IS_WIN:
+        return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+    try:
+        return " avx2 " in Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return False
+
+
+def expert_ram(st: dict, requested_gb: float | None = None) -> int:
+    """RAM our own expert cache may take: the plan's share, but never more than is free right now."""
+    if requested_gb is not None:
+        return int(requested_gb * GiB)
+    free, promised = free_memory()
+    hot = st["plan"]["cpu_hot_bytes"]
+    return max(0, min(pin_budget(st, None), free - hot - 3 * GiB, promised - hot - gpu_need(st["plan"]) - 6 * GiB))
+
+
+def model_facts(st: dict) -> dict:
+    """What the rules need to know about the model."""
+    arch = st["plan"]["arch"]
+    routed = [t for t in st["tensors"] if ROUTED_RE.search(t["name"])]
+    size = lambda ts: sum(t.get("nbytes") or t["bytes"] for t in ts)
+    weights = sum(math.prod(t["dims"]) for t in routed) or 1
+    layers = {layer_of(t["name"]) for t in routed}
+    return {"arch": arch, "n_expert": int(st["meta_keys"].get(f"{arch}.expert_count") or 0),
+            "n_used": int(st["meta_keys"].get(f"{arch}.expert_used_count") or 0), "routed": size(routed),
+            "weights": weights, "bpw": size(routed) * 8 / weights, "layers": len(layers) or 1,
+            "gate": any("gate" in t["name"] for t in routed)}
+
+
+def pack_bits(st: dict) -> int:
+    """Bits per weight in a new pack: no point in many more than the model has."""
+    return 4 if model_facts(st)["bpw"] <= 4.6 else 8
+
+
+def method_dir(st: dict) -> Path:
+    return Path(st["layout"]["primary_dir"]) / METHOD_FOLDER
+
+
+def pack_info(st: dict) -> dict | None:
+    """The finished pack of this model: {"bits", "rows", "pack", "eps"}."""
+    try:
+        info = json.loads((method_dir(st) / "pack.json").read_text(encoding="utf-8"))
+        size = sum(p.stat().st_size for p in model_paths(st))
+        if info["model_bytes"] == size and Path(info["pack"]).stat().st_size == info["bytes"] and Path(info["eps"]).exists():
+            return info
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def find_engine() -> Path | None:
+    """Our llama-server for the installed llama.cpp release."""
+    tag = llama_tag()
+    exe = ENGINE_DIR / tag / f"llama-server{'.exe' if IS_WIN else ''}" if tag else None
+    return exe if exe and exe.exists() and (exe.parent / "BUILT.json").exists() else None
+
+
+def find_inferssd() -> Path | None:
+    hits = sorted(INFERSSD_DIR.glob("*/*/bin/inferssd.exe" if IS_WIN else "*/*/bin/inferssd"), key=lambda p: p.stat().st_mtime)
+    return hits[-1] if hits else None
+
+
+def infeasible(st: dict, cfg: dict, ram: int | None = None) -> str | None:
+    """Why this setup cannot run with this model on this PC, or None. Only facts: sizes, tools, CPU."""
+    f, store, route = model_facts(st), cfg.get("store", "mmap"), cfg.get("route", "all")
+    ram = expert_ram(st, cfg.get("hx_ram_gb")) if ram is None else ram
+    if store == "mmap" and route == "all":
+        return None
+    if not f["n_expert"] or not f["routed"]:
+        return "the model has no routed experts"
+    if store == "inferssd":
+        return None if find_inferssd() else "InferSSD is not installed (hybrid install-engine)"
+    if not has_avx2():
+        return "this CPU has no AVX2"
+    if not find_engine():
+        return "our engine is not built for the installed llama.cpp (hybrid install-engine)"
+    if store != "mmap" and ram < 2 * f["n_used"] * f["routed"] / f["layers"] / f["n_expert"]:
+        return f"only {gb(ram)} of RAM is free for experts"
+    if store == "apro":
+        low = int(cfg.get("apro_low") or 2)
+        need = f["weights"] * low / 8
+        if need > ram:
+            return (f"it keeps {low} bits of every expert in RAM: {gb(need)}, and {gb(ram)} is free"
+                    + ("" if f["weights"] / 8 > ram else f" (1 bit would fit: --apro-low 1)"))
+    if store in ("paged", "apro") and not pack_info(st):
+        return f"it needs a pack of the experts, {gb(f['weights'] * pack_bits(st) / 8)} (hybrid pack)"
+    if route == "keep" and cfg.get("keep") in (None, "auto") and keep_share(st, cfg, ram) >= 1:
+        return "every expert fits in RAM already, so there is nothing to drop"
+    return None
+
+
+def keep_share(st: dict, cfg: dict, ram: int) -> float:
+    """KEEP's share of experts when it is chosen automatically: what fits, so that answers need no disk reads."""
+    f = model_facts(st)
+    one = f["routed"] / f["layers"] / f["n_expert"]
+    if cfg.get("store") == "paged":
+        one *= float(cfg.get("bits") or 3) / f["bpw"]
+    elif cfg.get("store", "mmap") == "mmap":
+        ram += st["plan"]["moe_cache_mib"] * MiB
+    n = (ram - 2 * f["n_used"] * one) / one / f["layers"]
+    return max(2.0 * f["n_used"] / f["n_expert"], min(1.0, n / f["n_expert"]))
+
+
+def why_not(st: dict, cfg: dict) -> str | None:
+    return conflict(cfg) or infeasible(st, cfg)
+
+
+def setup_name(cfg: dict) -> str:
+    s = cfg.get("store", "mmap")
+    if s == "paged":
+        s += f" {float(cfg.get('bits') or 3):g}-bit"
+    if cfg.get("route", "all") != "all":
+        s += f" + {cfg['route']}"
+    return s
+
+
+def same_output(cfg: dict) -> bool:
+    return STORES[cfg.get("store", "mmap")]["same"] and ROUTES[cfg.get("route", "all")]["same"] and not cfg.get("experts")
+
+
+def write_index(st: dict, packed: dict | None) -> Path:
+    """The list of tensors our engine reads (see engine/hx-core.h)."""
+    f, paths = model_facts(st), model_paths(st)
+    arch, routed = f["arch"], [t for t in st["tensors"] if ROUTED_RE.search(t["name"])]
+    up = next(t for t in routed if "ffn_up" in t["name"] or "gate_up" in t["name"])
+    longest = max(t["dims"][0] for t in routed)
+    rows = packed["rows"] if packed else max(1, (1 << 19) // longest)
+    norm = any("ffn_post_exp_norm" in t["name"] for t in st["tensors"])
+    act = 1 if f["gate"] else 0                       # gated: silu; without a gate: squared relu (Ergo)
+    out = [f"H|{f['n_expert']}|{up['dims'][0]}|{packed['bits'] if packed else 0}|{rows}|{act}|0|{int(norm)}"]
+    out += [f"F|{p}" for p in paths]
+    for t in routed:
+        m = LAYER_RE.search(t["name"])
+        n, r, e = t["dims"]
+        if e != f["n_expert"]:
+            die(f"{t['name']} has {e} experts, not {f['n_expert']}: these methods cannot be used with this model")
+        off = st["shards"][t["shard"]]["data_start"] + t["offset"]
+        stride = tensor_nbytes(t["dims"], t["type"])
+        if stride is None:
+            die(f"{t['name']} has a type this launcher does not know ({t['type']})")
+        stride //= e
+        if "gate_up" in t["name"]:                    # one tensor: the gate rows, then the up rows
+            half = r // 2
+            out += [f"T|{m[1]}|1|{t['type']}|{n}|{half}|{t['shard']}|{off}|{stride}",
+                    f"T|{m[1]}|0|{t['type']}|{n}|{half}|{t['shard']}|{off + stride // 2}|{stride}"]
+        else:
+            part = 0 if "ffn_up" in t["name"] else 1 if "ffn_gate" in t["name"] else 2
+            out.append(f"T|{m[1]}|{part}|{t['type']}|{n}|{r}|{t['shard']}|{off}|{stride}")
+    if packed:
+        out.append(f"P|{packed['pack']}|{packed['eps']}")
+    d = method_dir(st)
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / ("pack.index" if packed else "experts.index")
+    p.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return p
+
+
+def needs_hx(cfg: dict) -> bool:
+    return cfg.get("store") in ("exact", "paged", "apro") or cfg.get("route", "all") != "all"
+
+
+def engine_env(st: dict, cfg: dict) -> dict:
+    """Environment for our engine; {} when stock llama.cpp does it all."""
+    if not needs_hx(cfg):
+        return {}
+    store, route = cfg.get("store", "mmap"), cfg.get("route", "all")
+    ram = expert_ram(st, cfg.get("hx_ram_gb"))
+    packed = pack_info(st) if store in ("paged", "apro") else None
+    d = method_dir(st)
+    env = {"HX_INDEX": write_index(st, packed), "HX_MODE": "off" if store == "mmap" else store,
+           "HX_RAM_MIB": ram // MiB, "HX_STATS": STATE_DIR / "engine-stats.json"}
+    if store == "paged":
+        env["HX_BITS"] = cfg.get("bits") or 3
+    if store == "apro":
+        env["HX_APRO_LOW"] = cfg.get("apro_low") or 2
+    if route == "keep":
+        k = cfg.get("keep") or "auto"
+        env["HX_KEEP"] = k if k != "auto" or store != "mmap" else f"{keep_share(st, cfg, ram):.4f}"
+        if calibrated(st, "keep.map"):
+            env["HX_KEEP_T"] = d / "keep.map"
+    if route == "cecar":
+        env["HX_CECAR"] = cfg.get("cecar_tau") or max(1, model_facts(st)["n_used"] // 2)      # the paper: 4 of 8, 3 of 6
+        if calibrated(st, "cecar.net"):
+            env["HX_CECAR_NET"] = d / "cecar.net"
+    return {k: str(v) for k, v in env.items()}
+
+
+def calibrated(st: dict, name: str) -> bool:
+    """Is this calibration file there, and made for this model (same experts, same count)?"""
+    try:
+        note = json.loads((method_dir(st) / "calibration.json").read_text(encoding="utf-8"))
+        return note["model_bytes"] == sum(p.stat().st_size for p in model_paths(st)) and (method_dir(st) / name).exists() \
+            and name in note["files"]
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def inferssd_command(st: dict, port: int, ov: dict) -> tuple[list[str], dict]:
+    exe = find_inferssd()
+    if not exe:
+        die("InferSSD is not installed - run: hybrid install-engine")
+    home = INFERSSD_DIR / "home"                       # its measurements and prompt cache stay with ours
+    home.mkdir(parents=True, exist_ok=True)
+    # It counts physical memory only and dies with a MemoryError when Windows promises less than that
+    free, promised = free_memory()
+    room = max(0, promised - gpu_need(st["plan"]) - 6 * GiB)
+    vram = min(st["plan"]["moe_cache_mib"] * MiB, room // 2)
+    host = max(2 * GiB, min(room - vram, free - 3 * GiB))
+    return ([str(exe), "serve", "-m", str(first_shard(st)), "--host", "127.0.0.1", "--port", str(port),
+             "--context", str(ov.get("ctx") or st["ctx"]), "--draft-model", "off",
+             "--set", f"vram.budget={vram}", "--set", f"host.budget_mib={host // MiB}"],
+            {"INFERSSD_HOME": str(home), "LOCALAPPDATA": str(home)} if IS_WIN else {"INFERSSD_HOME": str(home)})
+
+
+# ---- installing the engines
+
+def find_cmake() -> str | None:
+    if shutil.which("cmake"):
+        return shutil.which("cmake")
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        hits = sorted(Path(base).glob("Microsoft Visual Studio/*/*/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe")) if base else []
+        if hits:
+            return str(hits[-1])
+    return None
+
+
+def build_engine(force: bool = False) -> bool:
+    """Build llama.cpp's own library with our additions, from the source of the installed release. The rest of
+    llama.cpp (server, CUDA backend) stays the official build, so no CUDA toolkit is needed."""
+    tag, server = llama_tag(), find_llama_server()
+    if not tag or not server:
+        die("llama.cpp not installed - run: hybrid install-llama")
+    dest = ENGINE_DIR / tag
+    if find_engine() and not force and json.loads((dest / "BUILT.json").read_text(encoding="utf-8")).get("src") == engine_src_hash():
+        say(f"Engine: already built for llama.cpp {tag}")
+        return True
+    cmake = find_cmake()
+    if not cmake:
+        say("Engine: not built. It needs CMake and a C++ compiler: winget install Kitware.CMake  and  "
+            "winget install Microsoft.VisualStudio.2022.BuildTools (with 'Desktop development with C++')")
+        return False
+    lib = server.parent / ("llama.dll" if IS_WIN else "libllama.so")
+    if not lib.exists():
+        say(f"Engine: not built. This llama.cpp has no separate {lib.name} to replace ({server.parent})")
+        return False
+    work = ENGINE_DIR / f"build-{tag}"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    say(f"Engine: fetching the llama.cpp {tag} source from GitHub...")
+    try:
+        with http(f"https://codeload.github.com/ggml-org/llama.cpp/zip/refs/tags/{tag}", timeout=600) as r:
+            zipfile.ZipFile(io.BytesIO(r.read())).extractall(work)
+    except Exception as e:
+        shutil.rmtree(work, ignore_errors=True)
+        say(f"Engine: could not download the source: {e}")
+        return False
+    src = next(p for p in work.iterdir() if p.is_dir())
+    log = LOG_DIR / "engine-build.log"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    steps = [[sys.executable, str(ENGINE_SRC / "patch.py"), str(src)],
+             [cmake, "-S", str(src), "-B", str(work / "b"), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
+              "-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=OFF", "-DGGML_CPU=OFF", "-DLLAMA_BUILD_COMMON=OFF",
+              "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_TOOLS=OFF", "-DLLAMA_BUILD_SERVER=OFF"]
+             + ([] if IS_WIN else ["-DCMAKE_CXX_FLAGS=-mavx2 -mfma"]),
+             [cmake, "--build", str(work / "b"), "--config", "Release", "--target", "llama", "hx-pack", "-j",
+              str(max(1, cpu_topology()["physical"] - 2))]]
+    say("Engine: compiling (a minute or two)...")
+    with open(log, "w", encoding="utf-8") as lf:
+        for cmd in steps:
+            lf.write("\n> " + " ".join(cmd) + "\n")
+            lf.flush()
+            if subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT,
+                              env={**os.environ, "MSBUILDDISABLENODEREUSE": "1"}).returncode:   # leave no workers behind
+                say(f"Engine: the build failed, so its methods stay off and llama.cpp is used as it is. Log: {log}")
+                return False
+    new = {n: next((p for p in (work / "b").rglob(n) if p.is_file()), None)
+           for n in (lib.name, "hx-pack.exe" if IS_WIN else "hx-pack")}
+    if None in new.values():
+        say(f"Engine: the build made no {', '.join(n for n, p in new.items() if p is None)}. Log: {log}")
+        return False
+    tmp = ENGINE_DIR / f"{tag}.part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    for p in server.parent.iterdir():                 # the official files, as links: they are 800 MB
+        if p.is_file() and p.name != lib.name:
+            try:
+                os.link(p, tmp / p.name)
+            except OSError:
+                shutil.copy2(p, tmp / p.name)
+    for n, p in new.items():
+        shutil.copy2(p, tmp / n)
+    r = subprocess.run([str(tmp / server.name), "--version"], capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        say(f"Engine: the new library does not work with this llama.cpp build:\n{(r.stdout + r.stderr)[-500:]}")
+        return False
+    (tmp / "BUILT.json").write_text(json.dumps({"tag": tag, "src": engine_src_hash()}), encoding="utf-8")
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+    shutil.rmtree(work, ignore_errors=True)
+    say(f"Engine: ready ({dest})")
+    return True
+
+
+def engine_src_hash() -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for p in sorted(ENGINE_SRC.glob("*")):
+        if p.suffix in (".h", ".cpp", ".py"):
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+    return h.hexdigest()[:16]
+
+
+def install_inferssd(force: bool = False) -> bool:
+    import hashlib
+    if find_inferssd() and not force:
+        say(f"InferSSD: already installed ({find_inferssd().parents[1].name})")
+        return True
+    if not IS_WIN:
+        say("InferSSD: not installed. This launcher only knows its Windows build; see github.com/wici-ai/inferssd")
+        return False
+    try:
+        rels = http_json("https://api.github.com/repos/wici-ai/inferssd/releases?per_page=10")
+        rel, a = next((r, a) for r in rels if not r.get("draft") for a in r.get("assets", [])
+                      if a["name"].endswith("-windows-x64-cuda.zip"))
+        want = (a.get("digest") or "").removeprefix("sha256:")
+        if not want:
+            say("InferSSD: not installed. GitHub lists no checksum for the file, so it cannot be checked.")
+            return False
+        say(f"InferSSD {rel['tag_name']}: downloading {a['name']} ({a['size'] / MiB:,.0f} MB)...")
+        with http(a["browser_download_url"], timeout=1800) as r:
+            data = r.read()
+    except StopIteration:
+        say("InferSSD: no Windows CUDA build found on GitHub")
+        return False
+    except Exception as e:
+        say(f"InferSSD: could not download it: {e}")
+        return False
+    if hashlib.sha256(data).hexdigest() != want:
+        say("InferSSD: the download does not match its checksum; not installed")
+        return False
+    dest = INFERSSD_DIR / rel["tag_name"]
+    tmp = dest.with_name(dest.name + ".part")
+    shutil.rmtree(tmp, ignore_errors=True)
+    zipfile.ZipFile(io.BytesIO(data)).extractall(tmp)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+    say(f"InferSSD: ready ({dest})")
+    return find_inferssd() is not None
+
+
+def cmd_install_engine(args) -> None:
+    ok = [build_engine(args.force)] if args.only != "inferssd" else []
+    ok += [install_inferssd(args.force)] if args.only != "hx" else []
+    if not all(ok):
+        sys.exit(1)
+
+
+# ---- offline work: packs and calibration
+
+def run_pack_tool(cmd: list[str], echo: bool = False) -> str:
+    tool = find_engine()
+    if not tool:
+        die("our engine is not built - run: hybrid install-engine")
+    exe = tool.parent / ("hx-pack.exe" if IS_WIN else "hx-pack")
+    p = subprocess.Popen([str(exe), *cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace")
+    last, shown = "", 0.0
+    try:
+        for line in p.stdout:
+            last = line.strip() or last
+            if echo and (time.time() - shown > 10 or not line.startswith("layer")):
+                shown = time.time()
+                say("  " + line.rstrip())
+    except KeyboardInterrupt:
+        p.kill()
+        raise
+    if p.wait():
+        die(f"hx-pack: {last}")
+    return last
+
+
+def cmd_pack(args) -> None:
+    """Rewrite the experts as bitplanes for the paged and apro stores. The model itself is not touched."""
+    st = need_state()
+    check_complete(st)
+    if not find_engine():
+        die("our engine is not built - run: hybrid install-engine")
+    f, bits = model_facts(st), args.max_bits or pack_bits(st)
+    have = pack_info(st)
+    if have and have["bits"] == bits and not args.force:
+        say(f"Already packed: {have['pack']}")
+        return
+    d = Path(args.out) if args.out else method_dir(st)
+    d.mkdir(parents=True, exist_ok=True)
+    pack = d / f"experts-{bits}bit.pack"
+    need = int(f["weights"] * bits / 8 * 1.03)
+    part = pack.with_name(pack.name + ".part")
+    free = (disk_free(str(d.drive or d.anchor)) or 0) + (part.stat().st_size if part.exists() else 0)
+    say(f"Packing {gb(f['routed'])} of experts into {bits} bitplanes: ~{gb(need)} in {d}")
+    say(f"  the model has {f['bpw']:.2f} bits per weight; the original stays as it is")
+    if free < need + 5 * GiB:
+        die(f"not enough free space there ({gb(free)}); pick another drive with --out")
+    if args.dry_run:
+        return
+    longest = max(t["dims"][0] for t in st["tensors"] if ROUTED_RE.search(t["name"]))
+    info = {"bits": bits, "rows": max(1, (1 << 19) // longest), "pack": str(pack), "eps": str(pack) + ".eps",
+            "model_bytes": sum(p.stat().st_size for p in model_paths(st))}
+    note = part.with_name(part.name + ".json")            # a stopped run continues only for the same model
+    if part.exists() and (not note.exists() or json.loads(note.read_text(encoding="utf-8")) != info):
+        part.unlink()
+        Path(info["eps"] + ".part").unlink(missing_ok=True)
+    note.write_text(json.dumps(info), encoding="utf-8")
+    say("  " + run_pack_tool(["pack", str(write_index(st, info)), str(args.threads or cpu_topology()["physical"])], True))
+    note.unlink()
+    info["bytes"] = pack.stat().st_size
+    method_dir(st).mkdir(parents=True, exist_ok=True)
+    (method_dir(st) / "pack.json").write_text(json.dumps(info), encoding="utf-8")
+    say("Try it: hybrid serve --store paged --bits 3    or let 'hybrid auto' compare it")
+
+
+def calibration_text(args, times: int) -> tuple[Path, bool]:
+    if getattr(args, "text", None):
+        return Path(args.text), True
+    text = STATE_DIR / "calibration.txt"
+    text.write_text(BUILTIN_CALIBRATION * times, encoding="utf-8")
+    return text, False
+
+
+def cmd_calibrate(args) -> None:
+    """Record the routing on calibration text, then fit KEEP's prompt -> answer map and CECAR's eviction scorers."""
+    st = need_state()
+    check_complete(st)
+    if not find_engine():
+        die("our engine is not built - run: hybrid install-engine")
+    text, own = calibration_text(args, 12)
+    if not own:
+        say("Using the built-in text, which is short and English only. Pass --text with your own chats/code for a map "
+            "that fits what you ask.")
+    d = method_dir(st)
+    trace = d / "trace"
+    cfg = {"store": "exact"} if not infeasible(st, {"store": "exact"}) else {"store": "mmap"}
+    d.mkdir(parents=True, exist_ok=True)
+    env = {"HX_INDEX": str(write_index(st, None)), "HX_MODE": "off" if cfg["store"] == "mmap" else "exact",
+           "HX_RAM_MIB": str(expert_ram(st) // MiB), "HX_TRACE": str(trace)}
+    say(f"Recording {args.chunks} pieces of 256 tokens (half prompt, half answer)...")
+    try:
+        ppl, out = run_perplexity(st, cfg, text, args.chunks, ctx=256, env=env)
+        if ppl is None:
+            die("the recording failed:\n" + out[-1500:])
+        note, idx = {"files": [], "own_text": own}, env["HX_INDEX"]
+        note["model_bytes"] = sum(p.stat().st_size for p in model_paths(st))
+        for name, cmd in (("keep.map", ["fit-keep", idx, f"{trace}.keep", str(d / "keep.map")]),
+                          ("cecar.net", ["fit-cecar", idx, f"{trace}.ids", str(model_facts(st)["n_used"]), str(d / "cecar.net")])):
+            res = json.loads(run_pack_tool(cmd))
+            if name == "keep.map":
+                say(f"  KEEP map: {res['samples']} samples; the top quarter of experts holds {res['held_by_map'] * 100:.1f}% of the "
+                    f"answer's weight on held-out text ({res['held_by_use'] * 100:.1f}% when ranked by use alone)")
+                if res["held_by_map"] <= res["held_by_use"]:
+                    say("    no better than ranking by use, so KEEP goes on ranking by use")
+                    continue
+            else:
+                say(f"  CECAR scorers: {res['tokens']} tokens, error {res['hot_mse']:.3f} (soon) / {res['cold_mse']:.3f} (later)")
+            note["files"].append(name)
+        (d / "calibration.json").write_text(json.dumps(note), encoding="utf-8")
+    finally:
+        for x in (".keep", ".ids"):
+            Path(str(trace) + x).unlink(missing_ok=True)
+
+
+# ---- choosing
+
+def candidates(st: dict) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Every store x routing, split into the ones that can run here and the ones that cannot (with the reason)."""
+    ok, no = [], []
+    for store in STORES:
+        for route in ROUTES:
+            for bits in ((2, 3) if store == "paged" else (None,)):
+                cfg = {"store": store, "route": route}
+                if bits:
+                    cfg["bits"] = bits
+                why = why_not(st, cfg)
+                if why is None and store == "paged" and bits >= pack_info(st)["bits"]:
+                    continue
+                ok.append(cfg) if why is None else no.append((setup_name(cfg), why))
+    return ok, no
+
+
+def cmd_methods(args) -> None:
+    say("Where the experts live (--store):")
+    for k, s in STORES.items():
+        say(f"  {k:9s} {'same output   ' if s['same'] else 'changes output'}  {s['what']}")
+    say("\nHow a token's experts are picked (--route):")
+    for k, s in ROUTES.items():
+        say(f"  {k:9s} {'same output   ' if s['same'] else 'changes output'}  {s['what']}")
+    say(f"\nGoes together: {COMBINES}.")
+    say("\nDoes not go together:")
+    for rule, why in CONFLICTS:
+        say("  " + " + ".join(f"{k} {'/'.join(v) if isinstance(v, tuple) else 'set' if v is True else v}" for k, v in rule.items())
+            + f": {why}")
+    for pair, why in EXCLUSIVE:
+        say(f"  {pair}: {why}")
+    st = load_state()
+    if not all(k in st for k in ("plan", "tensors", "shards", "layout")):
+        say("\nNo model is planned, so nothing can be said about this PC yet.")
+        return
+    ok, no = candidates(st)
+    say(f"\nWith {st['repo']} on this PC ({gb(expert_ram(st))} of RAM for experts now):")
+    for cfg in ok:
+        say(f"  can run    {setup_name(cfg)}")
+    for name, why in no:
+        if not any(why == w for _, w in CONFLICTS):
+            say(f"  cannot     {name}: {why}")
+    best = tuned_best(st)
+    say(f"\nIn use: {setup_name(best)}" + ("" if best else "  (nothing measured yet: hybrid auto)"))
+
+
+def tuned_best(st: dict) -> dict:
+    """The settings tune / auto chose, if they were measured with this model."""
+    t = st.get("tuned") or {}
+    if t.get("model") and st.get("layout") and t["model"] != str(first_shard(st)):
+        return {}
+    return t.get("best", {})
+
+
+def run_perplexity(st: dict, ov: dict, text: Path, chunks: int, ctx: int = 512, kv=("q8_0", "q8_0"),
+                   env: dict | None = None) -> tuple[float | None, str]:
+    env = engine_env(st, ov) if env is None else env
+    tool = find_tool("perplexity")
+    if env:
+        tool = find_engine().parent / f"llama-perplexity{'.exe' if IS_WIN else ''}"
+    if not tool or not tool.exists():
+        die("llama-perplexity not found - run: hybrid install-llama")
+    cmd = tool_cmd(tool, "perplexity") + ["-m", str(first_shard(st)), "-f", str(text), "-c", str(ctx), "-b", "2048",
+                                          "-ub", "2048", "--chunks", str(chunks), "-fa", "on", "-ctk", kv[0], "-ctv", kv[1],
+                                          "-t", str(cpu_topology()["physical"])] \
+        + placement_flags(st, llama_help(tool, "perplexity")) + override_kv(st, ov)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, **env})
+    out = r.stdout + r.stderr
+    m = re.findall(r"PPL\s*=\s*([\d.]+)", out) or re.findall(r"\[\d+\]([\d.]+)", out)
+    return (float(m[-1]) if m and r.returncode == 0 else None), out
+
+
+def measure_setup(st: dict, exe: Path, cfg: dict, args) -> float:
+    """Decode tokens/s of one setup; 0 when it does not run. Results are kept, so a stopped run continues."""
+    results = st.setdefault("tuned", {}).setdefault("results", [])
+    key = json.dumps({"model": str(first_shard(st)), "llama": llama_tag(), "tokens": args.tokens, **cfg}, sort_keys=True)
+    for r in results:
+        if r["cfg"] == key and r.get("tps"):
+            say(f"  (measured before) {r['tps']:.3f} tok/s")
+            return r["tps"]
+    cfg, pinner, srv, tps = dict(cfg), None, None, 0.0
+    try:
+        if cfg.get("store", "mmap") == "mmap":
+            pinner = start_pinning(st, args)
+            while pinner and not pinner.done.wait(0.5):  # short waits, so Ctrl+C / Ctrl+Break get through
+                pass
+        srv = launch_with_retries(dict(st), exe, args.port, cfg, False, args.load_timeout)   # a copy: it may shrink the plan
+        chat_request(args.port, [{"role": "user", "content": "Say hi."}], 8, extra={"ignore_eos": True})   # warm-up
+        tps = chat_request(args.port, [{"role": "user", "content": BENCH_PROMPT}], args.tokens, extra={"ignore_eos": True})["tps"]
+    except SystemExit:
+        pass
+    except Exception as e:
+        say(f"  trial failed: {e}")
+    finally:
+        if srv:
+            srv.stop()
+        if pinner:
+            pinner.close()
+    results.append({"cfg": key, "tps": tps, "at": time.strftime("%Y-%m-%d %H:%M")})
+    save_tuned(st)
+    return tps
+
+
+def save_tuned(st: dict) -> None:
+    """Save the measurements only: a GPU plan that shrank because VRAM was busy during a trial must not stick."""
+    disk = load_state()
+    disk["tuned"] = st["tuned"]
+    save_state(disk)
+
+
+def descend(st: dict, exe: Path, best: dict, best_tps: float, axes: list, args) -> tuple[dict, float]:
+    """Try one setting at a time and keep what is at least 3% faster (the rest is noise)."""
+    for name, values in axes:
+        for val in values:
+            change = val if isinstance(val, dict) else {name: val}
+            if all(best.get(k) == v for k, v in change.items()):
+                continue
+            cfg = dict(best, **change)
+            if conflict(cfg):
+                continue
+            say(f"\n-- {name} = " + (" ".join(str(v) for v in change.values()) if isinstance(val, dict) else str(val)))
+            tps = measure_setup(st, exe, cfg, args)
+            say(f"   {tps:.3f} tok/s  (best so far {best_tps:.3f})")
+            if tps > best_tps * 1.03:
+                best, best_tps = cfg, tps
+    return best, best_tps
+
+
+def tune_axes(st: dict, help_text: str, cfg: dict) -> list:
+    topo = cpu_topology()
+    axes = [("threads", ["physical", "logical"] + (["pcores", "pcores-ht"] if topo["hybrid"] else []))]
+    if cfg.get("store", "mmap") == "mmap" and "--moe-cache-cpu-share" in help_text and st["plan"]["moe_cache_mib"] > 0:
+        axes.append(("cpu_share", [None, 0.5, 1.0]))
+    if "--spec-type" in help_text:
+        # Draft length is measured, not assumed (2610.34440, 2610.15417): each drafted token brings its own experts
+        kinds = ["ngram"] + ([cfg["spec"]] if cfg.get("spec") in ("draft", "dspark") else [])
+        axes.append(("speculation", [{"spec": "off", "draft_max": None}]
+                     + [{"spec": k, "draft_max": n} for k in kinds for n in (1, 2, 3, 5, 8)]))
+    return axes
+
+
+def save_best(st: dict, best: dict, tps: float) -> None:
+    best = {k: v for k, v in best.items() if k != "ctx" and (v is not None or k == "cpu_share")}
+    st["tuned"].update(best=best, best_tps=tps, model=str(first_shard(st)))
+    save_tuned(st)
+
+
+def cmd_auto(args) -> None:
+    """Measure every setup that can run here and keep the best one. Setups that change the output only win when they
+    are clearly faster and stay within --max-loss of the model's own perplexity."""
+    st = need_state()
+    check_complete(st)
+    exe = find_llama_server()
+    if not exe:
+        die("llama.cpp not installed - run: hybrid install-llama")
+    if not args.no_install and not args.dry_run:
+        build_engine()
+        if not find_inferssd():
+            install_inferssd()
+    f, ram = model_facts(st), expert_ram(st)
+    if not args.dry_run and not args.same_output and find_engine() and f["routed"] and f["routed"] > ram and not pack_info(st):
+        need = f["weights"] * pack_bits(st) / 8
+        room = disk_free(str(method_dir(st).drive or method_dir(st).anchor)) or 0
+        if args.pack or need < min(50 * GiB, room / 4):
+            a = args.parse(["pack"])
+            a.fn(a)
+        else:
+            say(f"PagedMoE and APRO-MoE need a second copy of the experts ({gb(need)}), so they are left out. "
+                f"To include them: hybrid auto --pack")
+    ok, no = candidates(st)
+    if f["routed"] <= ram:
+        say(f"Every expert fits in RAM ({gb(f['routed'])} of {gb(ram)}): the methods that save SSD reads have nothing to save.")
+        ok, skip = [c for c in ok if same_output(c)], [c for c in ok if not same_output(c)]
+        no += [(setup_name(c), "every expert fits in RAM") for c in skip]
+    if args.same_output:
+        ok = [c for c in ok if same_output(c)]
+    ok.sort(key=lambda c: not same_output(c))
+    say("\nTo measure: " + ", ".join(setup_name(c) for c in ok))
+    for name, why in no:
+        say(f"  left out   {name}: {why}")
+    if args.dry_run:
+        return
+    if any(c["route"] != "all" for c in ok) and not (method_dir(st) / "calibration.json").exists():
+        say("\nCalibrating KEEP and CECAR first...")
+        a = args.parse(["calibrate"] + (["--text", args.text] if args.text else []))
+        try:
+            a.fn(a)
+        except SystemExit:
+            say("  calibration failed; they run without it (ranked by use, LRU/LFU eviction)")
+    base = dict(DEFAULT_SERVE, ctx=min(st["ctx"], 8192))
+    fit_expert_cache(st, 2 * GiB)                     # once, with room to spare: every trial gets the same GPU cache
+    rows, best, best_tps, ppl0 = [], None, 0.0, None
+    text, own = calibration_text(args, 8)
+    for c in ok:
+        cfg = dict(base, **c)
+        say(f"\n== {setup_name(c)}")
+        tps, loss, note = measure_setup(st, exe, cfg, args), None, ""
+        say(f"   {tps:.3f} tok/s")
+        if not tps:
+            note = "did not run"
+        elif same_output(c):
+            if tps > best_tps * 1.03:
+                best, best_tps = cfg, tps
+        elif tps <= best_tps * 1.1:
+            note = "not clearly faster, so its quality was not checked"
+        else:
+            if ppl0 is None:
+                ppl0 = run_perplexity(st, {"store": "exact"} if not why_not(st, {"store": "exact"}) else {}, text, args.chunks)[0]
+            ppl = run_perplexity(st, cfg, text, args.chunks)[0]
+            if not ppl or not ppl0:
+                note = "its quality could not be measured, so it is not used"
+            else:
+                loss = (ppl / ppl0 - 1) * 100
+                say(f"   perplexity {ppl:.3f}, the model's own {ppl0:.3f} ({loss:+.1f}%)")
+                if loss <= args.max_loss:
+                    best, best_tps = cfg, tps
+                else:
+                    note = f"loses more than {args.max_loss:g}%"
+        rows.append((setup_name(c), tps, loss, note))
+    if not best:
+        die("none of the setups ran; see the logs in " + str(LOG_DIR))
+    if not args.no_tune and best.get("store") != "inferssd":
+        say(f"\nFine-tuning {setup_name(best)}: threads, cache policy, speculation and draft length")
+        best, best_tps = descend(st, exe, best, best_tps, tune_axes(st, llama_help(exe), best), args)
+    save_best(st, best, best_tps)
+    st["tuned"]["auto"] = [{"setup": n, "tps": t, "loss": l, "note": x} for n, t, l, x in rows]
+    save_tuned(st)
+    say(f"\n  {'setup':24s} {'tok/s':>8s}  {'perplexity':>10s}")
+    for n, t, l, x in rows:
+        say(f"  {n:24s} {t:8.3f}  {'same' if l is None and not x and t else f'{l:+.1f}%' if l is not None else '-':>10s}  {x}")
+    say(f"\nBest: {setup_name(best)} at {best_tps:.3f} tokens/s. 'hybrid serve' uses it from now on.")
+    if not same_output(best):
+        say("  This setup changes the model's output" + ("." if own else "; its quality was checked on the short built-in text. "
+            "Check it on yours: hybrid auto --text your_chats.txt"))
+
+
+# --------------------------------------------------------------------------- commands: models, remove, run
+
+PARTS = {"download": "safetensors download", "gguf": "GGUF", "copy": "requantized / pruned copy"}
+
+
+def model_entries(st: dict) -> list[dict]:
+    """Every model the launcher has an entry for: the planned one first, then those noted in sources.json."""
+    known, out = load_sources(), []
+    if st.get("repo"):
+        src = st.get("source") or known.get(str(st["repo"]).lower())
+        out.append({"repo": st["repo"], "planned": True, "src": src, "layout": st.get("layout")})
+    seen = {str(e["repo"]).lower() for e in out}
+    return out + [{"repo": s["repo"], "planned": False, "src": s, "layout": s.get("copy")}
+                  for k, s in known.items() if k not in seen]
+
+
+def entry_parts(e: dict) -> dict[str, dict]:
+    """part -> {"dirs": its folders, "paths": what the launcher put there}. Only names the launcher knows are
+    listed, so anything else in those folders is never touched."""
+    src, lay, out = e["src"], e["layout"], {}
+    if src:
+        d, o = Path(src["dir"]), Path(src["out_dir"])
+        names = [Path(f["path"]).name for f in src.get("files") or []]
+        out["download"] = {"dirs": [d], "paths": [d / x for n in names for x in (n, n + ".part")]
+                           + [d / ".cache" / "huggingface"]}
+        rec = read_convert_record(o, src["repo"])
+        names = dict.fromkeys(Path(x["path"]).name for x in (src.get("outputs") or []) + (rec.get("outputs") or []))
+        out["gguf"] = {"dirs": [o], "paths": [o / x for n in names for x in (n, n + ".old")]
+                       + ([o / CONVERT_RECORD] if rec else []) + [o / ".converting"]}
+    if lay and not (src and same_path(lay["primary_dir"], src["out_dir"])):
+        main_dir, paths = Path(lay["primary_dir"]), []
+        for f in lay["files"]:
+            n = Path(f["path"]).name
+            paths += [Path(f["dir"]) / n, Path(f["dir"]) / (n + ".part"), main_dir / n]   # main_dir: maybe a link
+        out["copy" if src else "gguf"] = {
+            "dirs": list(dict.fromkeys([main_dir] + [Path(f["dir"]) for f in lay["files"]])), "paths": paths}
+    for name, p in out.items():
+        if name != "download":                       # packs and calibration made from that GGUF
+            for d in list(p["dirs"]):
+                p["paths"] += [x for x in (d / METHOD_FOLDER).glob("*") if x.is_file()]
+                try:                                 # a pack on another drive
+                    info = json.loads((d / METHOD_FOLDER / "pack.json").read_text(encoding="utf-8"))
+                    p["paths"] += [Path(info["pack"]), Path(info["eps"])]
+                except (OSError, ValueError, KeyError):
+                    pass
+                p["paths"].append(d / METHOD_FOLDER)
+        p["paths"] = [x for x in dict.fromkeys(p["paths"]) if os.path.lexists(x)]
+    return out
+
+
+def path_bytes(p: Path) -> int:
+    try:
+        return folder_bytes(p) if p.is_dir() and not p.is_symlink() else p.lstat().st_size
+    except OSError:
+        return 0
+
+
+def loose_files(folder: Path) -> list[Path]:
+    """The model files directly in a folder the launcher has no entry for."""
+    try:
+        return sorted(p for p in folder.iterdir() if (p.is_file() or p.is_symlink())
+                      and p.name.lower().endswith((".gguf", ".gguf.old", ".safetensors", ".gguf.part",
+                                                   ".safetensors.part")))
+    except OSError:
+        return []
+
+
+def loose_folders(entries: list[dict]) -> list[Path]:
+    """Folders in <disk>\\models with model files but no entry (an older model, the original of a requant, ...)."""
+    known = [d for e in entries for p in entry_parts(e).values() for d in p["dirs"]]
+    out = []
+    for disk in DEFAULT_DISKS:
+        try:
+            subs = sorted(p for p in (Path(disk_root(disk)) / "models").iterdir() if p.is_dir())
+        except OSError:
+            continue
+        out += [p for p in subs if loose_files(p) and not any(same_path(p, k) for k in known)]
+    return out
+
+
+def show_models(entries: list[dict], loose: list[Path]) -> None:
+    if not entries and not loose:
+        say("No models. Add one with: hybrid run   (or: hybrid plan --repo <owner/name>)")
+        return
+    for i, e in enumerate(entries, 1):
+        say(f"{i:3d}. {e['repo']}" + ("   <- planned (the one serve uses)" if e["planned"] else ""))
+        for name, p in entry_parts(e).items():
+            size = sum(path_bytes(x) for x in p["paths"])
+            say(f"       {name:9s} {gb(size) if p['paths'] else 'not on disk':>12s}   {p['dirs'][0]}"
+                + (f" (+{len(p['dirs']) - 1} more)" if len(p["dirs"]) > 1 else ""))
+    for i, d in enumerate(loose, len(entries) + 1):
+        say(f"{i:3d}. {d.name}   (files without an entry)")
+        say(f"       {'files':9s} {gb(sum(path_bytes(x) for x in loose_files(d))):>12s}   {d}")
+
+
+def cmd_models(args) -> None:
+    entries = model_entries(load_state())
+    show_models(entries, loose_folders(entries))
+    if entries:
+        say("\nRemove one with: hybrid remove <number or name>")
+
+
+def model_users(dirs: list[Path]) -> list[str]:
+    """Running programs that work with these folders: llama.cpp, hf, the converter, another hybrid command."""
+    cmd = (["powershell", "-NoProfile", "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
+            "Where-Object CommandLine | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"]
+           if IS_WIN else ["ps", "-eo", "pid=,args="])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        die(f"could not check whether the model is in use ({e}); nothing was removed")
+    if r.returncode != 0 or not r.stdout.strip():
+        die("could not check whether the model is in use; nothing was removed")
+    folders = [os.path.normcase(str(abs_dir(d))) for d in dirs]
+    busy = re.compile(r"hybrid_llm\.py\"?\s+(run|download|convert|requant|prune|profile|serve|tune|quality|"
+                      r"bench-disk|compare|link|plan)\b")
+    out = []
+    for line in r.stdout.splitlines():
+        pid, _, text = line.strip().partition(" ")
+        if not pid.isdigit() or int(pid) in (os.getpid(), os.getppid()):
+            continue
+        low = os.path.normcase(text)
+        tool = re.match(r'"?([^"]*[\\/])?(llama|hf|python|py)[\w.-]*"?(\s|$)', low)
+        if tool and "hybrid_llm.py" not in low and any(
+                re.search(re.escape(f) + r"([\\/\"'\s]|$)", low) for f in folders) or tool and busy.search(low):
+            out.append(f"{pid}: {text[:150]}")
+    return out
+
+
+def forget_parts(st: dict, e: dict, parts: list[str], whole: bool) -> None:
+    """Bring plan.json and sources.json in line with what was removed."""
+    key, known = str(e["repo"]).lower(), load_sources()
+    if whole:
+        known.pop(key, None)
+        (st.get("built") or {}).pop(key, None)
+    elif key in known:
+        if "gguf" in parts:
+            known[key].pop("outputs", None)
+        if "copy" in parts:
+            known[key].pop("copy", None)
+    if known or SOURCES_FILE.exists():
+        tmp = SOURCES_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(known, indent=1), encoding="utf-8")
+        os.replace(tmp, SOURCES_FILE)
+    if e["planned"] and whole:
+        STATE_FILE.unlink(missing_ok=True)
+        return
+    if e["planned"] and e["src"]:
+        on_copy = "copy" in entry_parts(e)
+        if "gguf" in parts:
+            (st.get("source") or {}).pop("outputs", None)
+            (st.get("built") or {}).pop(key, None)
+        if "copy" in parts or ("gguf" in parts and not on_copy):
+            for k in ("plan", "tensors", "shards", "layout", "profile", "pruned_from"):
+                st.pop(k, None)                         # they describe the files that are gone
+    if st:
+        save_state(st)
+
+
+def delete_paths(paths: list[Path], dirs: list[Path]) -> list[str]:
+    """Delete files (a link: only the link) and the folders that are empty afterwards. Returns the failures."""
+    failed = []
+    for p in paths:
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        except OSError as ex:
+            failed.append(f"{p}: {ex.strerror or ex}")
+    for d in dirs:
+        for q in (d / ".cache", d):
+            try:
+                q.rmdir()                               # refuses a folder that still holds something
+            except OSError:
+                pass
+    return failed
+
+
+def cmd_remove(args) -> None:
+    st = load_state()
+    entries = model_entries(st)
+    loose = loose_folders(entries)
+    target = args.model
+    if target is None:
+        show_models(entries, loose)
+        if not entries and not loose:
+            return
+        try:
+            target = input("\nNumber or name to remove (empty = nothing): ").strip()
+        except EOFError:
+            target = ""
+        if not target:
+            say("Nothing removed.")
+            return
+    only, picked, folder = args.only, None, None
+    if target.isdigit() and 1 <= int(target) <= len(entries) + len(loose):
+        n = int(target) - 1
+        picked, folder = (entries[n], None) if n < len(entries) else (None, loose[n - len(entries)])
+    else:
+        hits = [e for e in entries if e["repo"].lower() == target.lower()] or \
+               [e for e in entries if repo_name(e["repo"]).lower() == target.lower()]
+        dirs = [d for d in loose if d.name.lower() == target.lower()]
+        if len(hits) + len(dirs) > 1:
+            die(f"'{target}' matches more than one model; use its number from: hybrid models")
+        if hits or dirs:
+            picked, folder = (hits or [None])[0], (dirs or [None])[0]
+        elif Path(target).is_dir():
+            folder = abs_dir(target)
+            for e in entries:                           # a folder of a known model: that part of it
+                for name, p in entry_parts(e).items():
+                    if any(same_path(folder, d) for d in p["dirs"]):
+                        if only and only != name:
+                            die(f"{folder} is the {name} folder of {e['repo']}, not its {only}")
+                        picked, only = e, name
+        else:
+            die(f"no model '{target}'. See: hybrid models")
+
+    whole = False
+    if picked:
+        parts = entry_parts(picked)
+        if only and only not in parts:
+            die(f"{picked['repo']} has no '{only}' part (it has: {', '.join(parts) or 'only an entry'})")
+        names = [only] if only else list(parts)
+        whole = not only
+        chosen = {n: parts[n] for n in names}
+        title = picked["repo"]
+        # files another entry also uses stay
+        shared = {os.path.normcase(str(abs_dir(x))) for e in entries if e is not picked
+                  for p in entry_parts(e).values() for x in p["paths"]}
+    else:
+        if only or args.keep_files:
+            die(f"{folder} has no entry in the launcher; --only and --keep-files do not apply to it")
+        chosen = {"files": {"dirs": [folder], "paths": loose_files(folder)}}
+        if not chosen["files"]["paths"]:
+            die(f"no model files (.gguf / .safetensors) directly in {folder}")
+        title, names, shared = str(folder), [], set()
+
+    say(f"\n{title}")
+    paths, dirs, total = [], [], 0
+    for name, p in chosen.items():
+        if args.keep_files:
+            continue
+        mine = [x for x in p["paths"] if os.path.normcase(str(abs_dir(x))) not in shared]
+        size = sum(path_bytes(x) for x in mine)
+        say(f"  delete {PARTS.get(name, name)}: {len(mine)} item(s), {gb(size)}, in "
+            + ", ".join(str(d) for d in p["dirs"]))
+        for x in mine[:4]:
+            say(f"      {x.name}")
+        if len(mine) > 4:
+            say(f"      ... and {len(mine) - 4} more")
+        if len(mine) < len(p["paths"]):
+            say(f"      ({len(p['paths']) - len(mine)} item(s) are kept: another model uses them)")
+        paths, dirs, total = paths + mine, dirs + p["dirs"], total + size
+    paths = list(dict.fromkeys(paths))
+    if whole:
+        say("  forget its entry" + (" and the current plan" if picked["planned"] else "")
+            + (" (the files stay on disk)" if args.keep_files else ""))
+    if not whole and not paths:
+        say("  nothing on disk to remove.")
+        return
+    if picked and only == "download" and paths and not converted_files(picked["src"]) and \
+            not (parts.get("copy") or {}).get("paths"):
+        say("  WARNING: the GGUF is not built yet, so these files would have to be downloaded again.")
+    if args.dry_run:
+        say("Dry run: nothing was removed.")
+        return
+    users = model_users([d for p in chosen.values() for d in p["dirs"]])
+    if users:
+        die("a running program may be using this model. Stop it first:\n  " + "\n  ".join(users))
+    if not args.yes:
+        ask = f"Delete {gb(total)} for good (no recycle bin)?" if paths else "Forget this entry?"
+        try:
+            ok = input(f"{ask} Type yes: ").strip().lower() == "yes"
+        except EOFError:
+            ok = False
+        if not ok:
+            say("Nothing removed.")
+            return
+    failed = delete_paths(paths, dirs)
+    if failed:
+        die(f"{len(failed)} item(s) could not be deleted (open in another program?); the entry is kept:\n  "
+            + "\n  ".join(failed[:5]) + "\nClose that program and run the same command again.")
+    if picked:
+        forget_parts(st, picked, names, whole)
+    say(f"Removed. {gb(total)} freed." if paths else "Entry removed.")
+    left = [d for d in dict.fromkeys(dirs) if d.exists()]
+    if left and paths:
+        say("  Kept, because other files are in there: " + ", ".join(str(d) for d in left))
+
+
+def cmd_run(args) -> None:
+    """Every step from nothing to a model that can be served, one after another; finished steps are skipped."""
+    given = []
+    for flag in ("repo", "quant", "source_dir", "out_dir", "local_dir", "ctx"):
+        if getattr(args, flag) is not None:
+            given += ["--" + flag.replace("_", "-"), str(getattr(args, flag))]
+    if args.disks:
+        given += ["--disks", *args.disks]
+    st = load_state()
+    if given and args.repo is None and st.get("repo"):
+        given += ["--repo", st["repo"]]                 # other options: for the model that is planned now
+
+    def built(s):                                       # the GGUF (or a copy made from it) is there
+        return bool(converted_files(s["source"]) or active_copy(s, s["source"]["repo"]))
+
+    def planned(s):
+        if not s.get("repo") or (given and not done_plan[0]):
+            return False
+        return bool(s.get("source")) or all(k in s for k in ("plan", "tensors", "shards", "layout"))
+
+    def downloaded(s):
+        if s.get("source"):
+            return built(s) or not source_missing(s["source"])
+        try:
+            return all((Path(f["dir"]) / Path(f["path"]).name).stat().st_size == f["size"]
+                       for f in s["layout"]["files"]) and all(p.exists() for p in model_paths(s))
+        except OSError:
+            return False
+
+    done_plan = [False]
+    get = ["download"] + (["--parallel", str(args.parallel)] if args.parallel else [])
+    steps = [
+        ("install llama.cpp", lambda s: find_llama_server() is not None, ["install-llama"]),
+        ("plan", planned, ["plan", *given]),
+        ("download", downloaded, get),
+        ("convert", lambda s: not s.get("source") or (built(s) and "plan" in s), ["convert"]),
+        ("measure the disk", lambda s: bool((s.get("measured") or {}).get("disk_read_fault")), ["bench-disk"]),
+    ]
+    if args.requant:
+        steps.append(("requant", lambda s: (s.get("plan") or {}).get("bf16_hot_bytes", 0) <= 4 * GiB, ["requant"]))
+    if not args.no_auto:
+        steps.append(("find the best setup", lambda s: bool(s.get("tuned", {}).get("auto")) and bool(tuned_best(s)), ["auto"]))
+    for i, (name, ready, cmd) in enumerate(steps, 1):
+        if ready(load_state()):
+            say(f"[{i}/{len(steps)}] {name}: already done")
+            continue
+        say(f"\n[{i}/{len(steps)}] {name}   (hybrid {' '.join(cmd)})")
+        if args.dry_run:
+            say("  Dry run: stopping here; what comes after depends on this step.")
+            return
+        try:
+            a = args.parse(cmd)
+            a.fn(a)
+        except (SystemExit, KeyboardInterrupt) as ex:
+            if isinstance(ex, KeyboardInterrupt) or ex.code:
+                print(f"\nStopped at step {i} ({name}). Run 'hybrid run' again to continue from there.",
+                      file=sys.stderr, flush=True)
+            raise
+        if name == "plan":
+            done_plan[0] = True
+        if not ready(load_state()):
+            die(f"step {i} ({name}) finished, but its result is not complete. See the messages above, "
+                f"then run 'hybrid run' again.")
+    say(f"\nReady: {load_state()['repo']}")
+    if args.no_serve or args.dry_run:
+        say("Start it with: hybrid serve")
+        return
+    a = args.parse(["serve"])
+    a.fn(a)
+
+
 # --------------------------------------------------------------------------- CLI
 
+def add_method_opts(s) -> None:
+    s.add_argument("--store", choices=list(STORES), help="where the experts live (see: hybrid methods)")
+    s.add_argument("--route", choices=list(ROUTES), help="[E] how a token's experts are picked (see: hybrid methods)")
+    s.add_argument("--bits", type=float, help="[E] --store paged: average bits per expert weight (default 3)")
+    s.add_argument("--keep", type=keep_value, help="[E] --route keep: share of experts kept, e.g. 0.25 (default auto: what fits in RAM)")
+    s.add_argument("--cecar-tau", type=int, help="[E] --route cecar: this many top experts are always used (default: half)")
+    s.add_argument("--apro-low", type=int, choices=range(1, 8), help="[E] --store apro: bits kept in RAM for every expert (default 2)")
+    s.add_argument("--hx-ram-gb", type=float, help="RAM for experts with --store exact/paged/apro (default: auto)")
+
+
+def keep_value(x: str) -> str:
+    if x != "auto" and not 0 < float(x) <= 1:
+        raise ValueError(x)
+    return x
+
+
 def add_serve_opts(s) -> None:
+    add_method_opts(s)
+    s.add_argument("--draft-max", type=int, help="[E] tokens drafted at a time with --spec (default 3; tune measures it)")
     s.add_argument("--kv", choices=["auto", "native", *KV_PRESETS],
                    help="KV cache: q8, turbo (rotated 4-bit, TurboQuant/PolarQuant-style), turbo5, f16, "
                         "native (a TurboQuant/PolarQuant type if this build has one), auto (default)")
@@ -3621,6 +4797,34 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="hybrid", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("run", help="do every step that is still needed, in order: install-llama, plan, download, "
+                                   "convert, bench-disk, auto, serve; run it again to continue after a stop")
+    s.add_argument("--repo", help=f"model to run (default: the planned one, else {DEFAULT_REPO})")
+    s.add_argument("--quant", help="as in 'hybrid plan'")
+    s.add_argument("--disks", nargs="+", help="as in 'hybrid plan'")
+    s.add_argument("--source-dir", help="as in 'hybrid plan'")
+    s.add_argument("--out-dir", help="as in 'hybrid plan'")
+    s.add_argument("--local-dir", help="as in 'hybrid plan'")
+    s.add_argument("--ctx", type=int, help="as in 'hybrid plan'")
+    s.add_argument("--parallel", type=int, help="files downloaded at once (1 = strictly one after another)")
+    s.add_argument("--requant", action="store_true", help="also run 'hybrid requant' (writes a second copy)")
+    s.add_argument("--no-auto", action="store_true", help="skip 'hybrid auto' (measuring which setup is fastest)")
+    s.add_argument("--no-serve", action="store_true", help="stop before starting the server")
+    s.add_argument("--dry-run", action="store_true", help="show which steps are done and which one is next")
+    s.set_defaults(fn=cmd_run, parse=ap.parse_args)
+
+    s = sub.add_parser("models", help="list the models: entries, folders and sizes")
+    s.set_defaults(fn=cmd_models)
+
+    s = sub.add_parser("remove", help="delete a model's files and its entry (asks first)")
+    s.add_argument("model", nargs="?", help="number or name from 'hybrid models', or a folder (default: ask)")
+    s.add_argument("--only", choices=list(PARTS), help="remove just this part and keep the entry, "
+                                                       "e.g. --only download once the GGUF is built")
+    s.add_argument("--keep-files", action="store_true", help="only forget the entry; delete nothing")
+    s.add_argument("--dry-run", action="store_true", help="show what would be removed")
+    s.add_argument("--yes", action="store_true", help="don't ask")
+    s.set_defaults(fn=cmd_remove)
 
     s = sub.add_parser("doctor", help="show GPU, RAM, CPU, disks, LM Studio download and llama.cpp status")
     s.add_argument("--disks", nargs="+")
@@ -3736,7 +4940,43 @@ def main() -> None:
     s.add_argument("--experts", type=int)
     s.add_argument("--experts-scale", type=float, default=1.0)
     s.add_argument("--kv", default="q8", choices=["native", *KV_PRESETS])
+    add_method_opts(s)
     s.set_defaults(fn=cmd_quality)
+
+    s = sub.add_parser("methods", help="list the storage and routing methods, what combines, and what can run here")
+    s.set_defaults(fn=cmd_methods)
+
+    s = sub.add_parser("auto", help="measure every setup that can run on this PC and use the best one")
+    s.add_argument("--max-loss", type=float, default=2.0, help="largest perplexity loss in %% for setups that change the output (default 2)")
+    s.add_argument("--same-output", action="store_true", help="only setups that do not change the model's output")
+    s.add_argument("--text", help="your own text for calibration and the quality check")
+    s.add_argument("--pack", action="store_true", help="write the pack for paged / apro even if it is large")
+    s.add_argument("--no-tune", action="store_true", help="skip the fine-tuning of the winner")
+    s.add_argument("--no-install", action="store_true", help="do not build or download the extra engines")
+    s.add_argument("--dry-run", action="store_true", help="show what would be measured and what is left out, and why")
+    s.add_argument("--port", type=int, default=8081)
+    s.add_argument("--tokens", type=int, default=24)
+    s.add_argument("--chunks", type=int, default=4)
+    s.add_argument("--load-timeout", type=int, default=3600)
+    s.set_defaults(fn=cmd_auto, parse=ap.parse_args)
+
+    s = sub.add_parser("install-engine", help="build our llama.cpp additions (needs CMake and a C++ compiler) and get InferSSD")
+    s.add_argument("--only", choices=["hx", "inferssd"])
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_install_engine)
+
+    s = sub.add_parser("pack", help="[E] write the experts as bitplanes for --store paged / apro (a second copy)")
+    s.add_argument("--max-bits", type=int, choices=range(1, 9), help="bitplanes per weight (default 4 for a 4-bit model, else 8)")
+    s.add_argument("--out", help="folder for the pack (default: next to the model)")
+    s.add_argument("--threads", type=int)
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_pack)
+
+    s = sub.add_parser("calibrate", help="[E] learn from sample text for --route keep / cecar")
+    s.add_argument("--text", help="your own chats/code work best")
+    s.add_argument("--chunks", type=int, default=32)
+    s.set_defaults(fn=cmd_calibrate)
 
     s = sub.add_parser("chat", help="simple terminal chat against the running server")
     s.add_argument("--port", type=int, default=8080)
@@ -3750,6 +4990,8 @@ def main() -> None:
         remember_source(load_state())
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
+    if getattr(args, "only", None) and getattr(args, "keep_files", False):
+        ap.error("--only and --keep-files exclude each other")
     try:
         args.fn(args)
     except KeyboardInterrupt:
